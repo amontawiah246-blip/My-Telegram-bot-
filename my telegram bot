@@ -1,0 +1,699 @@
+"""
+app.py - Single-file Forex Signal App with Telegram Keyboard
+Primary provider: OANDA
+Fallbacks: Polygon, TwelveData
+Features:
+- /signal-ultra endpoint (generates real signals)
+- SQLite logging for signals & alerts
+- Lightweight hybrid AI + technical engine
+- Telegram keyboard webhook + registration + broadcast
+- SSE events stream & small dashboard
+"""
+
+import os
+import time
+import json
+import logging
+import sqlite3
+import threading
+from datetime import datetime
+from typing import List, Dict
+
+import requests
+import numpy as np
+from flask import Flask, request, jsonify, Response, render_template_string
+
+# ------------------------------
+# CONFIG - set env vars or edit here
+# ------------------------------
+OANDA_API_KEY = os.getenv("OANDA_API_KEY", "")  # <--- put your OANDA key here or in env
+POLYGON_API_KEY = os.getenv("POLYGON_API_KEY", "")
+TWELVEDATA_KEY = os.getenv("TWELVEDATA_KEY", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")  # Telegram bot token
+# TELEGRAM webhook must be set to https://<your-server>/telegram/webhook
+
+# App config
+CACHE_TTL_SECONDS = 8
+REAL_DATA_ONLY = True  # if True, do not fallback to generated sample data
+DB_FILE = os.getenv("DB_FILE", "signals.db")
+ALERT_POLL_INTERVAL = int(os.getenv("ALERT_POLL_INTERVAL", "12"))
+
+# Telegram base
+TELEGRAM_API_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+
+# Flask app
+app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
+
+# ------------------------------
+# SIMPLE TTL CACHE
+# ------------------------------
+class TTLCache:
+    def __init__(self):
+        self.store = {}
+        self.lock = threading.Lock()
+    def set(self, key, val, ttl):
+        with self.lock:
+            self.store[key] = (val, time.time() + ttl)
+    def get(self, key):
+        with self.lock:
+            v = self.store.get(key)
+            if not v:
+                return None
+            val, exp = v
+            if time.time() > exp:
+                del self.store[key]
+                return None
+            return val
+
+cache = TTLCache()
+
+# ------------------------------
+# DB helpers
+# ------------------------------
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT,
+            timeframe TEXT,
+            signal TEXT,
+            confidence REAL,
+            trend TEXT,
+            trade_levels TEXT,
+            created_at TEXT
+        );
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT,
+            timeframe TEXT,
+            payload TEXT,
+            created_at TEXT
+        );
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS telegram_subscribers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT UNIQUE,
+            label TEXT,
+            created_at TEXT
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def db_insert_signal(symbol, timeframe, signal, confidence, trend, trade_levels):
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("INSERT INTO signals (symbol,timeframe,signal,confidence,trend,trade_levels,created_at) VALUES (?,?,?,?,?,?,?)",
+                  (symbol, timeframe, signal, confidence, trend, json.dumps(trade_levels), datetime.utcnow().isoformat()))
+        conn.commit(); conn.close()
+    except Exception:
+        logging.exception("db_insert_signal failed")
+
+def db_insert_alert(symbol, timeframe, payload):
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("INSERT INTO alerts (symbol,timeframe,payload,created_at) VALUES (?,?,?,?)",
+                  (symbol, timeframe, json.dumps(payload), datetime.utcnow().isoformat()))
+        conn.commit(); conn.close()
+    except Exception:
+        logging.exception("db_insert_alert failed")
+
+# ------------------------------
+# HTTP helper
+# ------------------------------
+def http_get(url, headers=None, params=None, timeout=10, tries=3):
+    backoff = 0.5
+    for attempt in range(tries):
+        try:
+            r = requests.get(url, headers=headers or {}, params=params or {}, timeout=timeout)
+            if r.status_code == 200:
+                return r
+            logging.warning("HTTP %s for %s", r.status_code, url)
+        except Exception:
+            logging.exception("http_get exception")
+        time.sleep(backoff * (2 ** attempt))
+    return None
+
+# ------------------------------
+# Provider adapters: OANDA, Polygon, TwelveData
+# Each returns list of candles: {'time', 'open','high','low','close','volume'}
+# ------------------------------
+def fetch_from_oanda(instrument: str, granularity: str='M5', count: int=200):
+    if not OANDA_API_KEY:
+        logging.debug("OANDA key missing")
+        return None
+    try:
+        url = f"https://api-fxtrade.oanda.com/v3/instruments/{instrument}/candles"
+        # Use practice endpoint if needed:
+        # url = f"https://api-fxpractice.oanda.com/v3/instruments/{instrument}/candles"
+        headers = {"Authorization": f"Bearer {OANDA_API_KEY}"}
+        params = {"granularity": granularity, "count": count, "price": "M"}
+        r = http_get(url, headers=headers, params=params)
+        if not r:
+            return None
+        data = r.json()
+        if 'candles' not in data:
+            return None
+        out = []
+        for c in data['candles']:
+            # Skip incomplete candles if necessary
+            out.append({
+                'time': c.get('time'),
+                'open': float(c['mid']['o']),
+                'high': float(c['mid']['h']),
+                'low': float(c['mid']['l']),
+                'close': float(c['mid']['c']),
+                'volume': int(c.get('volume', 0))
+            })
+        return list(reversed(out))  # oldest->newest
+    except Exception:
+        logging.exception("fetch_from_oanda error")
+        return None
+
+def fetch_from_polygon(pair: str, timeframe: str='1min', limit: int=200):
+    if not POLYGON_API_KEY:
+        logging.debug("Polygon key missing")
+        return None
+    try:
+        # quick aggregate request (C:USD pairs) - formatting may need adjusting for FX tickers
+        tick = pair.replace('/', '')
+        tf_map = {'M1': '1min', 'M5': '5min', 'M15': '15min', 'H1': '60min'}
+        # polygon uses different endpoints; this is a lightweight attempt
+        url = f"https://api.polygon.io/v2/aggs/ticker/C:{tick}/range/1/minute/now/now"
+        params = {'apiKey': POLYGON_API_KEY, 'limit': limit}
+        r = http_get(url, params=params)
+        if not r: return None
+        data = r.json()
+        rows = data.get('results') or []
+        out=[]
+        for row in rows:
+            tms = int(row.get('t',0)/1000)
+            out.append({'time': datetime.utcfromtimestamp(tms).isoformat()+'Z',
+                        'open': float(row.get('o',0)), 'high': float(row.get('h',0)), 'low': float(row.get('l',0)),
+                        'close': float(row.get('c',0)), 'volume': float(row.get('v',0))})
+        return list(reversed(out))
+    except Exception:
+        logging.exception("fetch_from_polygon error")
+        return None
+
+def fetch_from_twelvedata(symbol: str, interval: str='1min', outputsize: int=200):
+    if not TWELVEDATA_KEY:
+        logging.debug("12Data key missing")
+        return None
+    try:
+        url = "https://api.twelvedata.com/time_series"
+        params = {'symbol': symbol.replace('/',''), 'interval': interval, 'outputsize': outputsize, 'apikey': TWELVEDATA_KEY}
+        r = http_get(url, params=params)
+        if not r: return None
+        data = r.json()
+        if data.get('status') == 'error':
+            return None
+        values = data.get('values') or []
+        out=[]
+        for v in reversed(values):
+            out.append({'time': v.get('datetime') or v.get('timestamp'), 'open': float(v['open']), 'high': float(v['high']), 'low': float(v['low']), 'close': float(v['close']), 'volume': float(v.get('volume',0))})
+        return out
+    except Exception:
+        logging.exception("fetch_from_twelvedata error")
+        return None
+
+def get_candles(symbol: str, timeframe: str, max_bars:int=200) -> List[Dict]:
+    key = f"candles:{symbol}:{timeframe}:{max_bars}"
+    cached = cache.get(key)
+    if cached: return cached
+    # try OANDA first
+    inst = symbol.replace('/','_')  # OANDA instrument format EUR_USD
+    res = fetch_from_oanda(inst, granularity=timeframe, count=max_bars)
+    if res and len(res) >= 50:
+        cache.set(key, res, CACHE_TTL_SECONDS); return res
+    # polygon fallback
+    res = fetch_from_polygon(symbol, timeframe, max_bars)
+    if res and len(res) >= 50:
+        cache.set(key, res, CACHE_TTL_SECONDS); return res
+    # twelve data fallback
+    res = fetch_from_twelvedata(symbol, interval=timeframe if timeframe else '1min', outputsize=max_bars)
+    if res and len(res) >= 50:
+        cache.set(key, res, CACHE_TTL_SECONDS); return res
+    # all failed
+    if REAL_DATA_ONLY:
+        return None
+    return None
+
+# ------------------------------
+# Indicator & signal logic (lightweight, numpy)
+# ------------------------------
+def sma(arr, n):
+    if len(arr) < n: return None
+    return float(np.mean(arr[-n:]))
+
+def rsi(arr, n=14):
+    if len(arr) <= n: return None
+    deltas = np.diff(arr)
+    up = deltas.clip(min=0)
+    down = -deltas.clip(max=0)
+    roll_up = np.mean(up[-n:])
+    roll_down = np.mean(down[-n:]) + 1e-9
+    rs = roll_up / roll_down
+    return 100 - (100 / (1 + rs))
+
+def atr_from_candles(candles, period=14):
+    if len(candles) < period+1: return 0.001
+    highs = np.array([c['high'] for c in candles])
+    lows = np.array([c['low'] for c in candles])
+    closes = np.array([c['close'] for c in candles])
+    trs = np.maximum(highs[1:]-lows[1:], np.maximum(np.abs(highs[1:]-closes[:-1]), np.abs(lows[1:]-closes[:-1])))
+    return float(np.nanmean(trs[-period:]))
+
+def calculate_trend_label(candles):
+    if not candles or len(candles) < 50:
+        return "Unknown"
+    closes = np.array([c['close'] for c in candles])
+    sma_fast = sma(closes, 10)
+    sma_slow = sma(closes, 50)
+    if sma_fast is None or sma_slow is None:
+        return "Unknown"
+    if sma_fast > sma_slow: return "Bullish"
+    if sma_fast < sma_slow: return "Bearish"
+    return "Ranging"
+
+# Hybrid lightweight signal engine
+def extreme_signal_engine(candles):
+    closes = np.array([c['close'] for c in candles])
+    if len(closes) < 6:
+        return {'signal': 'HOLD', 'reason': 'insufficient'}
+    momentum = closes[-1] - closes[-5]
+    vol = float(np.std(closes[-20:])) if len(closes) >= 20 else float(np.std(closes))
+    trend = calculate_trend_label(candles)
+    # rule-based + lightweight ensemble
+    buy_score = 0; sell_score = 0
+    # momentum
+    if momentum > 0: buy_score += 2
+    elif momentum < 0: sell_score += 2
+    # trend
+    if trend == 'Bullish': buy_score += 2
+    elif trend == 'Bearish': sell_score += 2
+    # volatility moderate preference
+    if vol < (np.mean(np.abs(np.diff(closes[-20:]))) * 2 + 1e-9): buy_score += 1
+    # RSI
+    r = rsi(closes, 14)
+    if r is not None:
+        if r < 30: buy_score += 2
+        elif r > 70: sell_score += 2
+    # final
+    if buy_score > sell_score:
+        return {'signal': 'BUY', 'confidence': min(95, 50 + (buy_score - sell_score) * 10)}
+    if sell_score > buy_score:
+        return {'signal': 'SELL', 'confidence': min(95, 50 + (sell_score - buy_score) * 10)}
+    return {'signal': 'HOLD', 'confidence': 50}
+
+def ultra_optimizer(base, candles):
+    closes = np.array([c['close'] for c in candles])
+    # alignment: correlation between close and linear trend
+    if len(closes) < 6:
+        alignment = 0.5
+    else:
+        x = np.arange(len(closes[-20:]))
+        y = closes[-20:]
+        if np.std(y) < 1e-9:
+            alignment = 0.5
+        else:
+            corr = np.corrcoef(x, y)[0,1] if len(x)>1 else 0
+            alignment = float((corr + 1) / 2)
+    volatility = float(np.std(closes[-20:])) if len(closes) >= 2 else 0.0
+    return {'signal': base.get('signal','HOLD'), 'alignment': max(0, min(1, alignment)), 'volatility': volatility, 'base_confidence': base.get('confidence',50)}
+
+def calculate_confidence_score(signal, trend, alignment, volatility):
+    score = 50
+    if signal == 'BUY' and trend == 'Bullish': score += 20
+    if signal == 'SELL' and trend == 'Bearish': score += 20
+    score += int(alignment * 20)
+    if volatility > 0.01: score -= 10
+    return max(0, min(100, score))
+
+def generate_entry_sl_tp(candles, signal, risk_mode='moderate'):
+    last = candles[-1]
+    price = last['close']
+    atr = atr_from_candles(candles)
+    if signal == 'BUY':
+        sl = price - atr * 1.5
+        tp = price + atr * 3
+    elif signal == 'SELL':
+        sl = price + atr * 1.5
+        tp = price - atr * 3
+    else:
+        sl = None; tp = None
+    return {'entry': round(price,6), 'stop_loss': (round(sl,6) if sl else None), 'take_profit': (round(tp,6) if tp else None)}
+
+# ------------------------------
+# Alerts storage & SSE
+# ------------------------------
+_alerts = []
+_alert_lock = threading.Lock()
+
+def push_alert(alert: dict):
+    # store alert and broadcast to Telegram subscribers
+    with _alert_lock:
+        _alerts.append(alert)
+        if len(_alerts) > 1000:
+            _alerts.pop(0)
+    db_insert_alert(alert.get('symbol',''), alert.get('timeframe',''), alert)
+    # broadcast to telegram asynchronously
+    try:
+        threading.Thread(target=broadcast_telegram_message, args=(format_alert_message(alert),), daemon=True).start()
+    except Exception:
+        logging.exception("telegram broadcast thread failed")
+
+def format_alert_message(alert: dict) -> str:
+    symbol = alert.get('symbol','')
+    tf = alert.get('timeframe','')
+    signal = alert.get('signal','')
+    conf = alert.get('confidence','')
+    trend = alert.get('trend','')
+    tl = alert.get('trade_levels',{}) or {}
+    entry = tl.get('entry'); sl = tl.get('stop_loss') or tl.get('sl'); tp = tl.get('take_profit') or tl.get('tp')
+    lines = [
+        f"<b>Signal</b>: {signal}",
+        f"<b>Symbol</b>: {symbol}",
+        f"<b>TF</b>: {tf}",
+        f"<b>Trend</b>: {trend}",
+        f"<b>Confidence</b>: {conf}%",
+    ]
+    if entry is not None: lines.append(f"<b>Entry</b>: {entry}")
+    if sl is not None: lines.append(f"<b>SL</b>: {sl}")
+    if tp is not None: lines.append(f"<b>TP</b>: {tp}")
+    lines.append(f"<i>{datetime.utcnow().isoformat()} UTC</i>")
+    return "\n".join(lines)
+
+@app.route('/events')
+def sse_events():
+    def gen():
+        last_idx = 0
+        while True:
+            time.sleep(1)
+            with _alert_lock:
+                if last_idx < len(_alerts):
+                    for a in _alerts[last_idx:]:
+                        yield f"data: {json.dumps(a)}\n\n"
+                    last_idx = len(_alerts)
+    return Response(gen(), mimetype='text/event-stream')
+
+# ------------------------------
+# Telegram helpers: register/list/send
+# ------------------------------
+def init_telegram_table():
+    # already created by init_db; kept for safety
+    init_db()
+
+def get_telegram_chat_ids():
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT chat_id FROM telegram_subscribers")
+        rows = c.fetchall(); conn.close()
+        return [r[0] for r in rows]
+    except Exception:
+        logging.exception("get_telegram_chat_ids")
+        return []
+
+def send_telegram_message(chat_id: str, text: str):
+    if not TELEGRAM_BOT_TOKEN:
+        logging.warning("TELEGRAM_BOT_TOKEN not set")
+        return False
+    try:
+        url = f"{TELEGRAM_API_BASE}/sendMessage"
+        payload = {'chat_id': chat_id, 'text': text, 'parse_mode': 'HTML'}
+        r = requests.post(url, json=payload, timeout=10)
+        if r.status_code == 200:
+            return True
+        logging.warning("Telegram send failed %s: %s", r.status_code, r.text)
+        return False
+    except Exception:
+        logging.exception("send_telegram_message")
+        return False
+
+def broadcast_telegram_message(text: str):
+    chat_ids = get_telegram_chat_ids()
+    for cid in chat_ids:
+        try:
+            send_telegram_message(cid, text)
+        except Exception:
+            logging.exception("broadcast to %s failed", cid)
+
+@app.route('/telegram/register', methods=['POST'])
+def telegram_register():
+    j = request.get_json() or {}
+    chat_id = str(j.get('chat_id') or j.get('chatId') or j.get('chat'))
+    label = j.get('label','')
+    if not chat_id:
+        return jsonify({'error':'chat_id required'}), 400
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR IGNORE INTO telegram_subscribers (chat_id, label, created_at) VALUES (?,?,?)",
+                  (chat_id, label, datetime.utcnow().isoformat()))
+        conn.commit(); conn.close()
+        return jsonify({'status':'subscribed','chat_id':chat_id}), 200
+    except Exception:
+        logging.exception("telegram_register")
+        return jsonify({'error':'failed'}), 500
+
+@app.route('/telegram/list_subscribers', methods=['GET'])
+def telegram_list():
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("SELECT chat_id,label,created_at FROM telegram_subscribers ORDER BY id DESC")
+        rows = c.fetchall(); conn.close()
+        subs = [{'chat_id':r[0],'label':r[1],'created_at':r[2]} for r in rows]
+        return jsonify({'subscribers': subs})
+    except Exception:
+        logging.exception("telegram_list")
+        return jsonify({'subscribers': []})
+
+# ------------------------------
+# Telegram Keyboard webhook handler
+# ------------------------------
+# In-memory user session: {chat_id: {'symbol':..., 'timeframe':...}}
+_user_state = {}
+SUPPORTED_PAIRS = ["EUR_USD", "EUR/USD", "EURUSD", "GBP_USD", "GBP/USD", "GBPUSD", "XAU_USD", "XAUUSD"]
+SUPPORTED_TFS = ["M1", "M5", "M15", "M30", "H1"]
+
+def telegram_send_keyboard(chat_id, text, buttons):
+    if not TELEGRAM_BOT_TOKEN:
+        logging.warning("telegram token missing; cannot send keyboard")
+        return
+    payload = {"chat_id": chat_id, "text": text, "reply_markup": {"keyboard": buttons, "one_time_keyboard": True, "resize_keyboard": True}}
+    try:
+        requests.post(f"{TELEGRAM_API_BASE}/sendMessage", json=payload, timeout=10)
+    except Exception:
+        logging.exception("telegram_send_keyboard failed")
+
+@app.route('/telegram/webhook', methods=['POST'])
+def telegram_webhook():
+    update = request.get_json() or {}
+    if 'message' not in update:
+        return Response("OK", status=200)
+    message = update['message']
+    text = message.get('text','').strip()
+    chat = message.get('chat', {})
+    chat_id = str(chat.get('id'))
+    if chat_id not in _user_state:
+        _user_state[chat_id] = {'symbol': None, 'timeframe': None}
+    # Normalize
+    up = text.upper()
+    # start
+    if up == '/START' or up == 'START':
+        # show symbol options
+        btns = [[p] for p in ["EURUSD","GBPUSD","XAUUSD","BTCUSD"]]
+        telegram_send_keyboard(chat_id, "Select trading pair:", btns)
+        return jsonify({}), 200
+    # if user picks a symbol that's in supported list
+    if up.replace('_','').replace('/','') in [s.replace('_','').replace('/','') for s in SUPPORTED_PAIRS]:
+        # store normalized symbol as EUR_USD for OANDA
+        norm = up.replace('/','_')
+        _user_state[chat_id]['symbol'] = norm
+        btns = [[tf] for tf in SUPPORTED_TFS]
+        telegram_send_keyboard(chat_id, f"Pair selected: {norm}\nChoose timeframe:", btns)
+        return jsonify({}), 200
+    # timeframe selection
+    if up in SUPPORTED_TFS:
+        _user_state[chat_id]['timeframe'] = up
+        telegram_send_keyboard(chat_id, f"Timeframe selected: {up}\nTap GET SIGNAL", [["GET SIGNAL"]])
+        return jsonify({}), 200
+    # get signal
+    if up == 'GET SIGNAL':
+        symbol = _user_state[chat_id].get('symbol')
+        timeframe = _user_state[chat_id].get('timeframe')
+        if not symbol or not timeframe:
+            telegram_send_keyboard(chat_id, "Please choose a pair and timeframe first.", [[ "EURUSD" ]])
+            return jsonify({}), 200
+        # call internal endpoint to get signal
+        try:
+            r = requests.post(f"http://127.0.0.1:5000/signal-ultra", json={'symbol': symbol, 'timeframe': timeframe}, timeout=12)
+            data = r.json()
+            # telegram-friendly message
+            msg = format_alert_message(data)
+            # send result
+            send_telegram_message(chat_id, msg)
+            # offer to choose again
+            telegram_send_keyboard(chat_id, "Choose another pair or timeframe:", [[p] for p in ["EURUSD","GBPUSD","XAUUSD","BTCUSD"]])
+        except Exception as e:
+            logging.exception("telegram webhook signal call failed")
+            send_telegram_message(chat_id, f"Error fetching signal: {str(e)}")
+        return jsonify({}), 200
+    # fallback
+    telegram_send_keyboard(chat_id, "Tap /start to begin or choose a supported pair.", [["/start"]])
+    return jsonify({}), 200
+
+# ------------------------------
+# API endpoints
+# ------------------------------
+@app.route('/health')
+def health():
+    return jsonify({'status':'healthy','time': datetime.utcnow().isoformat()})
+
+@app.route('/candles/<symbol>/<timeframe>')
+def api_candles(symbol, timeframe):
+    sym = symbol.replace('_','/').upper() if '_' in symbol else symbol.upper()
+    candles = get_candles(sym, timeframe, max_bars=300)
+    if candles is None:
+        return jsonify({'error':'no real data available'}), 503
+    return jsonify({'candles': candles, 'count': len(candles)})
+
+@app.route('/signal-ultra', methods=['POST'])
+def api_signal_ultra():
+    j = request.get_json() or {}
+    symbol = j.get('symbol') or j.get('pair')
+    timeframe = j.get('timeframe')
+    risk_mode = j.get('risk_mode', 'moderate')
+    if not symbol or not timeframe:
+        return jsonify({'error':'symbol and timeframe required'}), 400
+    # normalize symbol forms for provider
+    # Accept EUR_USD or EURUSD or EUR/USD
+    if '_' in symbol:
+        sym_oanda = symbol
+        sym_plain = symbol.replace('_','')
+    elif '/' in symbol:
+        sym_oanda = symbol.replace('/','_')
+        sym_plain = symbol.replace('/','')
+    else:
+        sym_plain = symbol
+        sym_oanda = symbol[:3] + '_' + symbol[3:]
+    candles = get_candles(sym_oanda, timeframe, max_bars=400)
+    if candles is None:
+        return jsonify({'error':'no real data available from providers'}), 503
+    if len(candles) < 50:
+        return jsonify({'error':'insufficient data (need >=50 bars)'}), 400
+    base = extreme_signal_engine(candles)
+    ultra = ultra_optimizer(base, candles)
+    final_signal = ultra.get('signal', base.get('signal','HOLD'))
+    alignment = ultra.get('alignment', 0.5)
+    volatility = ultra.get('volatility', 0.0)
+    trend = calculate_trend_label(candles)
+    confidence = calculate_confidence_score(final_signal, trend, alignment, volatility)
+    trade_levels = generate_entry_sl_tp(candles, final_signal, risk_mode)
+    payload = {
+        'symbol': symbol,
+        'timeframe': timeframe,
+        'signal': final_signal,
+        'trend': trend,
+        'confidence': confidence,
+        'alignment': alignment,
+        'volatility': volatility,
+        'trade_levels': trade_levels,
+        'timestamp': datetime.utcnow().isoformat()
+    }
+    # persist & push
+    db_insert_signal(symbol, timeframe, final_signal, confidence, trend, trade_levels)
+    push_alert({ 'symbol': symbol, 'timeframe': timeframe, 'signal': final_signal, 'confidence': confidence, 'trend': trend, 'trade_levels': trade_levels, 'timestamp': datetime.utcnow().isoformat() })
+    return jsonify(payload)
+
+# ------------------------------
+# Small Dashboard
+# ------------------------------
+DASH_HTML = """
+<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Signals</title>
+<style>body{font-family:Arial;padding:8px}#log{height:200px;overflow:auto;border:1px solid #ddd;padding:6px;background:#fafafa}</style></head>
+<body>
+<h3>Forex Signal App</h3>
+<input id="symbol" value="EUR_USD" /> <select id="tf"><option>M1</option><option>M5</option><option selected>M15</option><option>H1</option></select>
+<button onclick="getSignal()">Get Signal</button> <button onclick="startMonitor()">Start Monitor</button>
+<pre id="info"></pre>
+<h4>Realtime alerts</h4><div id="log"></div>
+<script>
+const evt = new EventSource('/events');
+evt.onmessage = e => { const obj=JSON.parse(e.data); const l=document.getElementById('log'); l.innerHTML = new Date().toLocaleTimeString() + ' - ' + JSON.stringify(obj) + '\\n' + l.innerHTML; };
+async function getSignal(){ const s=document.getElementById('symbol').value; const tf=document.getElementById('tf').value; const res=await fetch('/signal-ultra',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol:s,timeframe:tf})}); const data=await res.json(); document.getElementById('info').innerText = JSON.stringify(data,null,2); }
+async function startMonitor(){ const s=document.getElementById('symbol').value; const tf=document.getElementById('tf').value; await fetch('/alerts/start_monitor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol:s,timeframe:tf})}); alert('monitor started'); }
+</script>
+</body></html>
+"""
+@app.route('/dashboard')
+def dashboard():
+    return render_template_string(DASH_HTML)
+
+# ------------------------------
+# Monitors: start/stop
+# ------------------------------
+_monitors = {}
+def monitor_loop(symbol, timeframe, risk_mode='moderate', interval=ALERT_POLL_INTERVAL):
+    key = f"{symbol}:{timeframe}"
+    logging.info("Monitor started: %s", key)
+    last = None
+    while _monitors.get(key, False):
+        try:
+            r = requests.post(f"http://127.0.0.1:5000/signal-ultra", json={'symbol': symbol, 'timeframe': timeframe, 'risk_mode': risk_mode}, timeout=20)
+            if r.status_code == 200:
+                payload = r.json()
+                # push alert already called inside endpoint
+                last = payload
+            time.sleep(interval)
+        except Exception:
+            logging.exception("monitor loop error")
+            time.sleep(interval)
+    logging.info("Monitor stopped: %s", key)
+
+@app.route('/alerts/start_monitor', methods=['POST'])
+def start_monitor():
+    j = request.get_json() or {}
+    symbol = j.get('symbol'); timeframe = j.get('timeframe'); risk = j.get('risk_mode','moderate')
+    if not symbol or not timeframe: return jsonify({'error':'symbol/timeframe required'}),400
+    key = f"{symbol}:{timeframe}"
+    if _monitors.get(key):
+        return jsonify({'status':'already_running'}),200
+    _monitors[key] = True
+    t = threading.Thread(target=monitor_loop, args=(symbol, timeframe, risk), daemon=True)
+    t.start()
+    return jsonify({'status':'started','key':key})
+
+@app.route('/alerts/stop_monitor', methods=['POST'])
+def stop_monitor():
+    j = request.get_json() or {}
+    symbol = j.get('symbol'); timeframe = j.get('timeframe')
+    key = f"{symbol}:{timeframe}"
+    if _monitors.get(key):
+        _monitors[key] = False
+        del _monitors[key]
+        return jsonify({'status':'stopping'}),200
+    return jsonify({'status':'not_found'}),404
+
+@app.route('/alerts/history', methods=['GET'])
+def alerts_history():
+    with _alert_lock:
+        return jsonify({'history': list(_alerts)})
+
+# ------------------------------
+# Run server
+# ------------------------------
+if __name__ == "__main__":
+    host = os.getenv('HOST','0.0.0.0'); port = int(os.getenv('PORT','5000'))
+    logging.info("Starting app on %s:%s (OANDA primary)", host, port)
+    app.run(host=host, port=port, debug=True)
